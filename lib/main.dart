@@ -1,8 +1,9 @@
-import 'package:flutter/material.dart';
-
 import 'dart:async';
+import 'dart:math';
 
 import 'package:battery_plus/battery_plus.dart';
+import 'package:flutter/material.dart';
+import 'package:sensors_plus/sensors_plus.dart';
 
 void main() => runApp(const MyApp());
 
@@ -29,6 +30,11 @@ class HomePage extends StatefulWidget {
 class _HomePageState extends State<HomePage> {
   final Battery _battery = Battery();
   int _level = 100;
+  int _currentIndex = 0;
+
+  // XYZ 軸即時數據
+  double _x = 0, _y = 0, _z = 0;
+  StreamSubscription<AccelerometerEvent>? _accelSub;
   StreamSubscription<BatteryState>? _sub;
 
   @override
@@ -38,6 +44,22 @@ class _HomePageState extends State<HomePage> {
     _sub = _battery.onBatteryStateChanged.listen((state) {
       _updateLevel();
     });
+
+    _accelSub = accelerometerEventStream().listen((event) {
+      if (!mounted) return;
+      setState(() {
+        _x = event.x;
+        _y = event.y;
+        _z = event.z;
+      });
+    });
+  }
+
+  @override
+  void dispose() {
+    _sub?.cancel();
+    _accelSub?.cancel();
+    super.dispose();
   }
 
   Future<void> _updateLevel() async {
@@ -48,11 +70,7 @@ class _HomePageState extends State<HomePage> {
     });
   }
 
-  @override
-  void dispose() {
-    _sub?.cancel();
-    super.dispose();
-  }
+  double get _totalAcceleration => sqrt(_x * _x + _y * _y + _z * _z);
 
   @override
   Widget build(BuildContext context) {
@@ -72,7 +90,10 @@ class _HomePageState extends State<HomePage> {
                   Container(
                     width: 36,
                     height: 36,
-                    color: Colors.white,
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
                     child: const Icon(
                       Icons.shield_outlined,
                       color: Colors.deepOrange,
@@ -117,7 +138,7 @@ class _HomePageState extends State<HomePage> {
               ),
             ),
 
-            // 下面是內容區，之後的卡片都放這裡
+            // 內容區
             Expanded(
               child: ListView(
                 padding: const EdgeInsets.all(16),
@@ -132,28 +153,51 @@ class _HomePageState extends State<HomePage> {
                     child: Row(
                       children: [
                         Container(
-                          width: 56,
-                          height: 56,
-                          decoration: BoxDecoration(
+                          width: 48,
+                          height: 48,
+                          decoration: const BoxDecoration(
+                            color: Color(0xFF23422E),
                             shape: BoxShape.circle,
-                            color: const Color(0x2630D158),
                           ),
                           child: const Icon(
-                            Icons.shield_outlined,
-                            color: Color(0xFF30D158),
+                            Icons.sensors,
+                            color: Color(0xFF32D74B),
+                            size: 26,
                           ),
                         ),
                         const SizedBox(width: 14),
-                        const Expanded(
-                          child: Text(
-                            '即時偵測中',
-                            style: TextStyle(
-                              fontSize: 20,
-                              fontWeight: FontWeight.bold,
-                            ),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text(
+                                '即時偵測中',
+                                style: TextStyle(
+                                  fontSize: 20,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text('$_level%'),
+                              const SizedBox(height: 4),
+                              Text(
+                                'X: ${_x.toStringAsFixed(2)}  Y: ${_y.toStringAsFixed(2)}  Z: ${_z.toStringAsFixed(2)}',
+                                style: const TextStyle(
+                                  color: Colors.white70,
+                                  fontSize: 14,
+                                ),
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                '合加速度: ${_totalAcceleration.toStringAsFixed(2)} m/s²',
+                                style: const TextStyle(
+                                  color: Color(0xFF32D74B),
+                                  fontSize: 13,
+                                ),
+                              ),
+                            ],
                           ),
                         ),
-                        Text('$_level%'),
                       ],
                     ),
                   ),
@@ -165,7 +209,12 @@ class _HomePageState extends State<HomePage> {
       ),
       bottomNavigationBar: BottomNavigationBar(
         type: BottomNavigationBarType.fixed,
-        currentIndex: 0,
+        currentIndex: _currentIndex,
+        onTap: (index) {
+          setState(() {
+            _currentIndex = index;
+          });
+        },
         items: const [
           BottomNavigationBarItem(icon: Icon(Icons.home), label: '首頁'),
           BottomNavigationBarItem(icon: Icon(Icons.map_outlined), label: '地圖'),
