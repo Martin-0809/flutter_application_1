@@ -5,26 +5,36 @@
 // gestures. You can also use WidgetTester to find child widgets in the widget
 // tree, read text, and verify that the values of widget properties are correct.
 
-import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:flutter_application_1/main.dart';
 
 void main() {
-  testWidgets('Counter increments smoke test', (WidgetTester tester) async {
-    // Build our app and trigger a frame.
+  testWidgets('Home page displays title and navigation', (
+    WidgetTester tester,
+  ) async {
     await tester.pumpWidget(const MyApp());
 
-    // Verify that our counter starts at 0.
-    expect(find.text('0'), findsOneWidget);
-    expect(find.text('1'), findsNothing);
+    expect(find.text('登山跌落偵測'), findsOneWidget);
+    expect(find.text('首頁'), findsOneWidget);
+    expect(find.text('地圖'), findsOneWidget);
+    expect(find.text('緊急連絡'), findsOneWidget);
+    expect(find.text('設定'), findsOneWidget);
 
-    // Tap the '+' icon and trigger a frame.
-    await tester.tap(find.byIcon(Icons.add));
+    await tester.tap(find.text('設定'));
     await tester.pump();
 
-    // Verify that our counter has incremented.
-    expect(find.text('0'), findsNothing);
-    expect(find.text('1'), findsOneWidget);
+    expect(find.text('跌落偵測'), findsOneWidget);
+    expect(find.text('背景監控'), findsOneWidget);
+
+    await tester.tap(find.text('地圖'));
+    await tester.pump();
+    expect(find.text('目前位置'), findsOneWidget);
+    expect(find.text('附近資源'), findsOneWidget);
+
+    await tester.tap(find.text('緊急連絡'));
+    await tester.pump();
+    expect(find.text('緊急求助'), findsOneWidget);
+    expect(find.text('緊急聯絡人'), findsOneWidget);
   });
 }
