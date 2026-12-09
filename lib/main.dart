@@ -1,12 +1,28 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math';
 
 import 'package:battery_plus/battery_plus.dart';
+import 'package:flutter/foundation.dart'
+    show defaultTargetPlatform, kIsWeb, TargetPlatform;
+import 'package:flutter/services.dart';
+import 'package:geolocator/geolocator.dart';
+import 'package:maplibre_gl/maplibre_gl.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sensors_plus/sensors_plus.dart';
+import 'package:url_launcher/url_launcher.dart';
+import 'package:flutter_application_1/nearby_resource_service.dart';
 
-// 應用程式進入點：啟動 MyApp 並建立 Widget 樹。
-void main() => runApp(const MyApp());
+// 應用程式進入點：先註冊 Android 地圖實作，再建立 Widget 樹。
+void main() {
+  if (!kIsWeb &&
+      defaultTargetPlatform == TargetPlatform.android &&
+      !MapLibrePlatform.isRegistered) {
+    MapLibreNativePlugin.registerWith();
+  }
+  runApp(const MyApp());
+}
 
 // 應用程式根元件，負責設定整體主題與首頁。
 class MyApp extends StatelessWidget {
@@ -333,9 +349,209 @@ class _HomePageState extends State<HomePage> {
   }
 }
 
-// 地圖頁面：以緊湊卡片呈現目前位置與附近救援地點。
-class MapPage extends StatelessWidget {
+// 地圖頁面：以 MapLibre 顯示底圖、目前位置與附近救援地點。
+class MapPage extends StatefulWidget {
   const MapPage({super.key});
+
+  @override
+  State<MapPage> createState() => _MapPageState();
+}
+
+class _MapPageState extends State<MapPage> {
+  static const _fallbackLocation = LatLng(23.4704, 120.9576);
+  static const _mapStyle = 'https://tiles.openfreemap.org/styles/liberty';
+
+  MapLibreMapController? _mapController;
+  Position? _position;
+  StreamSubscription<Position>? _positionSubscription;
+  final NearbyResourceService _nearbyResourceService = NearbyResourceService();
+  List<NearbyResource> _nearbyResources = const [];
+  int _nearbyRequestId = 0;
+  bool _isLocating = true;
+  bool _isLoadingNearbyResources = false;
+  String? _locationMessage;
+  String? _nearbyResourcesError;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_locate());
+  }
+
+  @override
+  void dispose() {
+    _positionSubscription?.cancel();
+    _nearbyResourceService.close();
+    super.dispose();
+  }
+
+  Future<void> _locate() async {
+    setState(() {
+      _isLocating = true;
+      _locationMessage = null;
+    });
+
+    try {
+      if (!await Geolocator.isLocationServiceEnabled()) {
+        _setLocationMessage('請開啟裝置定位服務');
+        return;
+      }
+
+      var permission = await Geolocator.checkPermission();
+      if (permission == LocationPermission.denied) {
+        permission = await Geolocator.requestPermission();
+      }
+      if (permission == LocationPermission.denied) {
+        _setLocationMessage('定位權限未授予');
+        return;
+      }
+      if (permission == LocationPermission.deniedForever) {
+        _setLocationMessage('定位權限已永久拒絕，請至系統設定開啟');
+        return;
+      }
+
+      final position = await Geolocator.getCurrentPosition(
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.high,
+          timeLimit: Duration(seconds: 15),
+        ),
+      );
+      if (!mounted) return;
+
+      setState(() {
+        _position = position;
+        _locationMessage = null;
+      });
+      unawaited(_loadNearbyResources(position));
+      await _updateMapPosition(position, recenter: true);
+      _listenForLocationUpdates();
+    } on TimeoutException {
+      _setLocationMessage('定位逾時，請稍後重新定位');
+    } on LocationServiceDisabledException {
+      _setLocationMessage('請開啟裝置定位服務');
+    } on PermissionDefinitionsNotFoundException catch (error) {
+      _setLocationMessage('定位權限設定錯誤：${error.message ?? '請檢查應用程式設定'}');
+    } on PlatformException catch (error) {
+      _setLocationMessage('無法取得目前位置：${error.message ?? error.code}');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isLocating = false;
+        });
+      }
+    }
+  }
+
+  void _setLocationMessage(String message) {
+    if (!mounted) return;
+    setState(() {
+      _locationMessage = message;
+    });
+  }
+
+  Future<void> _loadNearbyResources(Position position) async {
+    final requestId = ++_nearbyRequestId;
+    setState(() {
+      _isLoadingNearbyResources = true;
+      _nearbyResourcesError = null;
+    });
+
+    try {
+      final resources = await _nearbyResourceService.fetch(
+        latitude: position.latitude,
+        longitude: position.longitude,
+      );
+      if (!mounted || requestId != _nearbyRequestId) return;
+      setState(() {
+        _nearbyResources = resources;
+      });
+    } on NearbyResourceException catch (error) {
+      if (!mounted || requestId != _nearbyRequestId) return;
+      setState(() {
+        _nearbyResourcesError = error.message;
+      });
+    } finally {
+      if (mounted && requestId == _nearbyRequestId) {
+        setState(() {
+          _isLoadingNearbyResources = false;
+        });
+      }
+    }
+  }
+
+  void _listenForLocationUpdates() {
+    _positionSubscription ??=
+        Geolocator.getPositionStream(
+          locationSettings: const LocationSettings(
+            accuracy: LocationAccuracy.high,
+            distanceFilter: 5,
+          ),
+        ).listen(
+          (position) {
+            if (!mounted) return;
+            final resources =
+                _nearbyResources
+                    .map(
+                      (resource) => resource.copyWith(
+                        distanceMeters: Geolocator.distanceBetween(
+                          position.latitude,
+                          position.longitude,
+                          resource.latitude,
+                          resource.longitude,
+                        ),
+                      ),
+                    )
+                    .toList()
+                  ..sort(
+                    (a, b) => a.distanceMeters.compareTo(b.distanceMeters),
+                  );
+            setState(() {
+              _position = position;
+              _nearbyResources = resources;
+              _locationMessage = null;
+            });
+            unawaited(_updateMapPosition(position));
+          },
+          onError: (Object error) {
+            _setLocationMessage('定位更新失敗：$error');
+          },
+        );
+  }
+
+  void _onMapCreated(MapLibreMapController controller) {
+    _mapController = controller;
+    final position = _position;
+    if (position != null) {
+      unawaited(_updateMapPosition(position));
+    }
+  }
+
+  Future<void> _updateMapPosition(
+    Position position, {
+    bool recenter = false,
+  }) async {
+    final controller = _mapController;
+    if (controller == null) return;
+
+    final target = LatLng(position.latitude, position.longitude);
+    try {
+      await controller.updateManualLocation(
+        ManualLocationUpdate(
+          target: target,
+          horizontalAccuracy: position.accuracy,
+          altitude: position.altitude,
+          bearing: position.heading >= 0 ? position.heading : null,
+          speed: position.speed,
+          timestamp: position.timestamp,
+        ),
+      );
+      if (recenter) {
+        await controller.animateCamera(CameraUpdate.newLatLngZoom(target, 15));
+      }
+    } on PlatformException catch (error) {
+      _setLocationMessage('無法在地圖顯示目前位置：${error.message ?? error.code}');
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -344,44 +560,30 @@ class MapPage extends StatelessWidget {
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
       children: [
-        Container(
-          height: 280,
-          clipBehavior: Clip.antiAlias,
-          decoration: BoxDecoration(
-            color: colorScheme.surfaceContainer,
-            borderRadius: BorderRadius.circular(28),
-          ),
+        AspectRatio(
+          aspectRatio: 1,
           child: Stack(
             children: [
-              CustomPaint(
-                size: Size.infinite,
-                painter: _MapPlaceholderPainter(colorScheme),
-              ),
-              Align(
-                alignment: const Alignment(0, -0.15),
-                child: Container(
-                  width: 56,
-                  height: 56,
-                  decoration: BoxDecoration(
-                    color: colorScheme.primaryContainer,
-                    shape: BoxShape.circle,
-                    boxShadow: [
-                      BoxShadow(
-                        color: colorScheme.primary.withValues(alpha: 0.35),
-                        blurRadius: 16,
-                      ),
-                    ],
+              ClipRRect(
+                borderRadius: BorderRadius.circular(28),
+                child: MapLibreMap(
+                  initialCameraPosition: const CameraPosition(
+                    target: _fallbackLocation,
+                    zoom: 8,
                   ),
-                  child: Icon(
-                    Icons.navigation,
-                    color: colorScheme.onPrimaryContainer,
-                  ),
+                  styleString: _mapStyle,
+                  locationSource: const ManualLocationSource(),
+                  myLocationEnabled: true,
+                  attributionButtonPosition: AttributionButtonPosition.topRight,
+                  scaleControlEnabled: true,
+                  scaleControlPosition: ScaleControlPosition.topLeft,
+                  onMapCreated: _onMapCreated,
                 ),
               ),
               Positioned(
-                left: 16,
-                right: 16,
-                bottom: 16,
+                left: 12,
+                right: 12,
+                bottom: 12,
                 child: Card(
                   margin: EdgeInsets.zero,
                   child: ListTile(
@@ -391,11 +593,26 @@ class MapPage extends StatelessWidget {
                       child: const Icon(Icons.location_on_outlined),
                     ),
                     title: const Text('目前位置'),
-                    subtitle: const Text('玉山登山步道'),
+                    subtitle: Text(
+                      [
+                        if (_position != null)
+                          '${_position!.latitude.toStringAsFixed(5)}, '
+                              '${_position!.longitude.toStringAsFixed(5)}',
+                        ?_locationMessage,
+                        if (_position == null && _locationMessage == null)
+                          '正在取得目前位置…',
+                      ].join('\n'),
+                    ),
                     trailing: IconButton(
                       tooltip: '重新定位',
-                      onPressed: () {},
-                      icon: const Icon(Icons.my_location),
+                      onPressed: _isLocating ? null : _locate,
+                      icon: _isLocating
+                          ? const SizedBox(
+                              width: 20,
+                              height: 20,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.my_location),
                     ),
                   ),
                 ),
@@ -404,83 +621,381 @@ class MapPage extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 16),
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                '附近資源',
+                style: Theme.of(context).textTheme.titleMedium
+                    ?.copyWith(fontWeight: FontWeight.w700),
+              ),
+            ),
+            IconButton(
+              tooltip: '重新搜尋附近資源',
+              onPressed: _position == null || _isLoadingNearbyResources
+                  ? null
+                  : () => _loadNearbyResources(_position!),
+              icon: _isLoadingNearbyResources
+                  ? const SizedBox(
+                      width: 20,
+                      height: 20,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.refresh),
+            ),
+          ],
+        ),
         Text(
-          '附近資源',
-          style: Theme.of(context).textTheme.titleMedium
-              ?.copyWith(fontWeight: FontWeight.w700),
+          '15 公里範圍 · 資料來源：© OpenStreetMap contributors',
+          style: Theme.of(context).textTheme.bodySmall,
         ),
         const SizedBox(height: 8),
-        const Card(
-          margin: EdgeInsets.zero,
-          child: ListTile(
-            leading: Icon(Icons.local_hospital_outlined),
-            title: Text('登山服務站'),
-            subtitle: Text('距離約 1.8 公里'),
-            trailing: Icon(Icons.chevron_right),
-          ),
-        ),
-        const SizedBox(height: 8),
-        const Card(
-          margin: EdgeInsets.zero,
-          child: ListTile(
-            leading: Icon(Icons.call_outlined),
-            title: Text('緊急救援中心'),
-            subtitle: Text('距離約 3.4 公里'),
-            trailing: Icon(Icons.chevron_right),
-          ),
-        ),
+        if (_isLoadingNearbyResources)
+          const Card(
+            margin: EdgeInsets.zero,
+            child: ListTile(
+              leading: SizedBox(
+                width: 20,
+                height: 20,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+              title: Text('正在搜尋附近資源…'),
+            ),
+          )
+        else if (_nearbyResourcesError != null)
+          Card(
+            margin: EdgeInsets.zero,
+            child: ListTile(
+              leading: const Icon(Icons.cloud_off_outlined),
+              title: const Text('無法載入附近資源'),
+              subtitle: Text(_nearbyResourcesError!),
+              trailing: IconButton(
+                tooltip: '重試',
+                onPressed: _position == null
+                    ? null
+                    : () => _loadNearbyResources(_position!),
+                icon: const Icon(Icons.refresh),
+              ),
+            ),
+          )
+        else if (_position == null)
+          const Card(
+            margin: EdgeInsets.zero,
+            child: ListTile(
+              leading: Icon(Icons.location_searching),
+              title: Text('取得目前位置後即可搜尋附近資源'),
+            ),
+          )
+        else if (_nearbyResources.isEmpty)
+          const Card(
+            margin: EdgeInsets.zero,
+            child: ListTile(
+              leading: Icon(Icons.info_outline),
+              title: Text('15 公里內沒有找到已登記的資源'),
+            ),
+          )
+        else
+          for (final resource in _nearbyResources.take(10))
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Card(
+                margin: EdgeInsets.zero,
+                child: ListTile(
+                  leading: Icon(_resourceIcon(resource.kind)),
+                  title: Text(resource.name),
+                  subtitle: Text(resource.kind.label),
+                  trailing: Text(_formatDistance(resource.distanceMeters)),
+                ),
+              ),
+            ),
       ],
     );
   }
+
+  IconData _resourceIcon(NearbyResourceKind kind) => switch (kind) {
+    NearbyResourceKind.medical => Icons.local_hospital_outlined,
+    NearbyResourceKind.police => Icons.local_police_outlined,
+    NearbyResourceKind.fire => Icons.fire_truck_outlined,
+    NearbyResourceKind.rescue => Icons.emergency_outlined,
+    NearbyResourceKind.shelter => Icons.cabin_outlined,
+    NearbyResourceKind.water => Icons.water_drop_outlined,
+  };
+
+  String _formatDistance(double meters) => meters < 1000
+      ? '${meters.round()} 公尺'
+      : '${(meters / 1000).toStringAsFixed(1)} 公里';
 }
 
-// 繪製地圖頁的簡化示意背景，不需要額外地圖套件。
-class _MapPlaceholderPainter extends CustomPainter {
-  const _MapPlaceholderPainter(this.colorScheme);
+class _EmergencyContact {
+  const _EmergencyContact({required this.name, required this.phone});
 
-  final ColorScheme colorScheme;
+  final String name;
+  final String phone;
+
+  Map<String, String> toJson() => {'name': name, 'phone': phone};
+
+  static _EmergencyContact fromJson(Object? value) {
+    if (value is! Map<String, dynamic> ||
+        value['name'] is! String ||
+        value['phone'] is! String) {
+      throw const FormatException('聯絡人資料格式錯誤');
+    }
+
+    final name = (value['name'] as String).trim();
+    final phone = (value['phone'] as String).trim();
+    if (name.isEmpty || phone.isEmpty) {
+      throw const FormatException('聯絡人資料不可為空');
+    }
+    return _EmergencyContact(name: name, phone: phone);
+  }
+}
+
+class _ContactFormDialog extends StatefulWidget {
+  const _ContactFormDialog({this.contact});
+
+  final _EmergencyContact? contact;
 
   @override
-  void paint(Canvas canvas, Size size) {
-    final background = Paint()
-      ..color = colorScheme.surfaceContainerLow
-      ..style = PaintingStyle.fill;
-    canvas.drawRect(Offset.zero & size, background);
+  State<_ContactFormDialog> createState() => _ContactFormDialogState();
+}
 
-    final road = Paint()
-      ..color = colorScheme.outlineVariant
-      ..strokeWidth = 12
-      ..style = PaintingStyle.stroke;
-    final secondaryRoad = Paint()
-      ..color = colorScheme.outlineVariant.withValues(alpha: 0.65)
-      ..strokeWidth = 5
-      ..style = PaintingStyle.stroke;
+class _ContactFormDialogState extends State<_ContactFormDialog> {
+  final _formKey = GlobalKey<FormState>();
+  late final TextEditingController _nameController;
+  late final TextEditingController _phoneController;
 
-    canvas.drawLine(
-      Offset(-20, size.height * 0.25),
-      Offset(size.width + 20, size.height * 0.7),
-      road,
-    );
-    canvas.drawLine(
-      Offset(size.width * 0.2, -20),
-      Offset(size.width * 0.72, size.height + 20),
-      secondaryRoad,
-    );
-    canvas.drawLine(
-      Offset(size.width * 0.72, -20),
-      Offset(size.width * 0.35, size.height + 20),
-      secondaryRoad,
+  @override
+  void initState() {
+    super.initState();
+    _nameController = TextEditingController(text: widget.contact?.name ?? '');
+    _phoneController = TextEditingController(text: widget.contact?.phone ?? '');
+  }
+
+  @override
+  void dispose() {
+    _nameController.dispose();
+    _phoneController.dispose();
+    super.dispose();
+  }
+
+  void _save() {
+    if (!_formKey.currentState!.validate()) return;
+    Navigator.pop(
+      context,
+      _EmergencyContact(
+        name: _nameController.text.trim(),
+        phone: _phoneController.text.trim(),
+      ),
     );
   }
 
   @override
-  bool shouldRepaint(covariant _MapPlaceholderPainter oldDelegate) =>
-      oldDelegate.colorScheme != colorScheme;
+  Widget build(BuildContext context) => AlertDialog(
+    title: Text(widget.contact == null ? '新增聯絡人' : '編輯聯絡人'),
+    content: Form(
+      key: _formKey,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          TextFormField(
+            key: const Key('contact-name-field'),
+            controller: _nameController,
+            autofocus: true,
+            textInputAction: TextInputAction.next,
+            decoration: const InputDecoration(
+              labelText: '姓名或稱呼',
+              hintText: '例如：家人',
+            ),
+            validator: (value) =>
+                value == null || value.trim().isEmpty ? '請輸入姓名或稱呼' : null,
+          ),
+          const SizedBox(height: 12),
+          TextFormField(
+            key: const Key('contact-phone-field'),
+            controller: _phoneController,
+            keyboardType: TextInputType.phone,
+            decoration: const InputDecoration(
+              labelText: '電話號碼',
+              hintText: '例如：0912-345-678',
+            ),
+            validator: (value) {
+              final phone = value?.trim() ?? '';
+              if (phone.isEmpty) return '請輸入電話號碼';
+              if (!RegExp(r'^\+?[0-9()\-\s]{3,20}$').hasMatch(phone)) {
+                return '請輸入有效的電話號碼';
+              }
+              return null;
+            },
+          ),
+        ],
+      ),
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('取消'),
+      ),
+      FilledButton(onPressed: _save, child: const Text('儲存')),
+    ],
+  );
 }
 
-// 緊急連絡頁面：提供緊急電話與常用聯絡人。
-class EmergencyContactsPage extends StatelessWidget {
+// 緊急連絡頁面：管理本機聯絡人資料，並提供撥號功能。
+class EmergencyContactsPage extends StatefulWidget {
   const EmergencyContactsPage({super.key});
+
+  @override
+  State<EmergencyContactsPage> createState() => _EmergencyContactsPageState();
+}
+
+class _EmergencyContactsPageState extends State<EmergencyContactsPage> {
+  static const _storageKey = 'emergency_contacts';
+
+  List<_EmergencyContact> _contacts = const [];
+  bool _isLoading = true;
+  bool _isSaving = false;
+  String? _loadError;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_loadContacts());
+  }
+
+  Future<void> _loadContacts() async {
+    setState(() {
+      _isLoading = true;
+      _loadError = null;
+    });
+
+    try {
+      final preferences = await SharedPreferences.getInstance();
+      final storedContacts = preferences.getString(_storageKey);
+      final decodedContacts = storedContacts == null
+          ? <Object?>[]
+          : jsonDecode(storedContacts);
+      if (decodedContacts is! List<Object?>) {
+        throw const FormatException('聯絡人資料格式錯誤');
+      }
+      final contacts = decodedContacts.map(_EmergencyContact.fromJson).toList();
+      if (!mounted) return;
+      setState(() {
+        _contacts = contacts;
+        _isLoading = false;
+      });
+    } on FormatException {
+      _setLoadError('聯絡人資料格式錯誤，請重試。');
+    } on PlatformException {
+      _setLoadError('無法讀取聯絡人資料，請檢查裝置儲存空間後重試。');
+    } on MissingPluginException {
+      _setLoadError('聯絡人儲存功能尚未啟用，請重新啟動 App。');
+    }
+  }
+
+  void _setLoadError(String message) {
+    if (!mounted) return;
+    setState(() {
+      _isLoading = false;
+      _loadError = message;
+    });
+  }
+
+  Future<void> _saveContacts(List<_EmergencyContact> contacts) async {
+    setState(() {
+      _isSaving = true;
+    });
+
+    try {
+      final preferences = await SharedPreferences.getInstance();
+      final saved = await preferences.setString(
+        _storageKey,
+        jsonEncode(contacts.map((contact) => contact.toJson()).toList()),
+      );
+      if (!mounted) return;
+      if (!saved) {
+        setState(() {
+          _isSaving = false;
+        });
+        _showMessage('無法儲存聯絡人，請檢查裝置儲存空間後重試。');
+        return;
+      }
+
+      setState(() {
+        _contacts = contacts;
+        _isSaving = false;
+      });
+    } on PlatformException {
+      _showSaveError('無法儲存聯絡人，請檢查裝置儲存空間後重試。');
+    } on MissingPluginException {
+      _showSaveError('聯絡人儲存功能尚未啟用，請重新啟動 App。');
+    }
+  }
+
+  void _showSaveError(String message) {
+    if (!mounted) return;
+    setState(() {
+      _isSaving = false;
+    });
+    _showMessage(message);
+  }
+
+  void _showMessage(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  Future<void> _editContact({_EmergencyContact? contact, int? index}) async {
+    final updatedContact = await showDialog<_EmergencyContact>(
+      context: context,
+      builder: (context) => _ContactFormDialog(contact: contact),
+    );
+
+    if (updatedContact == null || !mounted) return;
+    final contacts = List<_EmergencyContact>.of(_contacts);
+    if (index == null) {
+      contacts.add(updatedContact);
+    } else {
+      contacts[index] = updatedContact;
+    }
+    await _saveContacts(contacts);
+  }
+
+  Future<void> _deleteContact(int index) async {
+    final contact = _contacts[index];
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('刪除聯絡人'),
+        content: Text('確定要刪除「${contact.name}」嗎？'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('刪除'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    final contacts = List<_EmergencyContact>.of(_contacts)..removeAt(index);
+    await _saveContacts(contacts);
+  }
+
+  Future<void> _callNumber(String phone) async {
+    try {
+      final launched = await launchUrl(Uri(scheme: 'tel', path: phone));
+      if (!launched) _showMessage('無法啟動撥號功能，請確認裝置支援電話撥號。');
+    } on PlatformException {
+      _showMessage('無法啟動撥號功能，請確認裝置支援電話撥號。');
+    } on MissingPluginException {
+      _showMessage('撥號功能尚未啟用，請重新啟動 App。');
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -517,7 +1032,7 @@ class EmergencyContactsPage extends StatelessWidget {
                 ),
                 const SizedBox(height: 16),
                 FilledButton.icon(
-                  onPressed: () {},
+                  onPressed: _isSaving ? null : () => _callNumber('119'),
                   icon: const Icon(Icons.phone),
                   label: const Text('撥打 119'),
                   style: FilledButton.styleFrom(
@@ -531,39 +1046,105 @@ class EmergencyContactsPage extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 16),
-        Text(
-          '緊急聯絡人',
-          style: Theme.of(context).textTheme.titleMedium
-              ?.copyWith(fontWeight: FontWeight.w700),
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                '緊急聯絡人',
+                style: Theme.of(context).textTheme.titleMedium
+                    ?.copyWith(fontWeight: FontWeight.w700),
+              ),
+            ),
+            FilledButton.icon(
+              onPressed: _isLoading || _loadError != null || _isSaving
+                  ? null
+                  : () => _editContact(),
+              icon: const Icon(Icons.person_add_alt_1),
+              label: const Text('新增'),
+            ),
+          ],
         ),
         const SizedBox(height: 8),
-        Card(
-          margin: EdgeInsets.zero,
-          child: ListTile(
-            leading: const CircleAvatar(child: Icon(Icons.person_outline)),
-            title: const Text('家人'),
-            subtitle: const Text('0912-345-678'),
-            trailing: IconButton(
-              tooltip: '撥打家人',
-              onPressed: () {},
-              icon: const Icon(Icons.phone_outlined),
+        if (_isSaving) const LinearProgressIndicator(),
+        if (_isLoading)
+          const Card(
+            margin: EdgeInsets.zero,
+            child: ListTile(
+              leading: SizedBox(
+                width: 20,
+                height: 20,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+              title: Text('正在載入聯絡人…'),
             ),
-          ),
-        ),
-        const SizedBox(height: 8),
-        Card(
-          margin: EdgeInsets.zero,
-          child: ListTile(
-            leading: const CircleAvatar(child: Icon(Icons.group_outlined)),
-            title: const Text('登山隊長'),
-            subtitle: const Text('0987-654-321'),
-            trailing: IconButton(
-              tooltip: '撥打登山隊長',
-              onPressed: () {},
-              icon: const Icon(Icons.phone_outlined),
+          )
+        else if (_loadError != null)
+          Card(
+            margin: EdgeInsets.zero,
+            child: ListTile(
+              leading: const Icon(Icons.error_outline),
+              title: Text(_loadError!),
+              trailing: IconButton(
+                tooltip: '重新載入',
+                onPressed: _isSaving ? null : _loadContacts,
+                icon: const Icon(Icons.refresh),
+              ),
             ),
-          ),
-        ),
+          )
+        else if (_contacts.isEmpty)
+          const Card(
+            margin: EdgeInsets.zero,
+            child: ListTile(
+              leading: Icon(Icons.person_add_alt_1),
+              title: Text('尚未新增緊急聯絡人'),
+              subtitle: Text('新增聯絡人後，可直接從這裡撥打電話。'),
+            ),
+          )
+        else
+          for (var index = 0; index < _contacts.length; index++)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Card(
+                margin: EdgeInsets.zero,
+                child: ListTile(
+                  leading: const CircleAvatar(
+                    child: Icon(Icons.person_outline),
+                  ),
+                  title: Text(_contacts[index].name),
+                  subtitle: Text(_contacts[index].phone),
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      IconButton(
+                        tooltip: '撥打${_contacts[index].name}',
+                        onPressed: _isSaving
+                            ? null
+                            : () => _callNumber(_contacts[index].phone),
+                        icon: const Icon(Icons.phone_outlined),
+                      ),
+                      PopupMenuButton<String>(
+                        tooltip: '聯絡人操作',
+                        enabled: !_isSaving,
+                        onSelected: (action) {
+                          if (action == 'edit') {
+                            _editContact(
+                              contact: _contacts[index],
+                              index: index,
+                            );
+                          } else if (action == 'delete') {
+                            _deleteContact(index);
+                          }
+                        },
+                        itemBuilder: (context) => const [
+                          PopupMenuItem(value: 'edit', child: Text('編輯')),
+                          PopupMenuItem(value: 'delete', child: Text('刪除')),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
       ],
     );
   }

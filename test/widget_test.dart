@@ -5,6 +5,7 @@
 // gestures. You can also use WidgetTester to find child widgets in the widget
 // tree, read text, and verify that the values of widget properties are correct.
 
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:flutter_application_1/main.dart';
@@ -30,6 +31,8 @@ void main() {
     await tester.tap(find.text('地圖'));
     await tester.pump();
     expect(find.text('目前位置'), findsOneWidget);
+    await tester.drag(find.byType(ListView).last, const Offset(0, -600));
+    await tester.pump(const Duration(seconds: 1));
     expect(find.text('附近資源'), findsOneWidget);
 
     await tester.tap(find.text('緊急連絡'));
